@@ -179,11 +179,11 @@ export default function App() {
   const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const undoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const menuActionHandler = useRef<(action: string) => void>(() => {});
 
   // ==================== EFFECTS ====================
   // Save todos
   useEffect(() => {
-  const menuActionHandler = useRef<(action: string) => void>(() => {});
     if (storageBlocked) return;
     try {
       writeStoredTodos(todos);
