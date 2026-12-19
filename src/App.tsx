@@ -10,6 +10,7 @@ import {
   writeStoredTodos,
 } from "./todoStorage";
 import { reorderVisibleTodos } from "./todoOperations";
+import { TODO_TEXT_CLASS } from "./todoText";
 
 // ==================== TYPES ====================
 type FilterType = "all" | "active" | "completed";
@@ -987,7 +988,7 @@ export default function App() {
                     ) : (
                       <>
                         <p
-                          className={`font-medium truncate ${
+                          className={`${TODO_TEXT_CLASS} ${
                             todo.completed
                               ? "line-through text-gray-400"
                               : isDark ? "text-white" : "text-gray-700"
