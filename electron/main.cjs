@@ -1,7 +1,21 @@
 const { app, BrowserWindow, Menu, shell } = require('electron');
 const path = require('path');
+const { pathToFileURL } = require('url');
 
 let mainWindow;
+
+function openExternalWebUrl(url) {
+  try {
+    const protocol = new URL(url).protocol;
+    if (protocol !== 'https:' && protocol !== 'http:') return;
+
+    void shell.openExternal(url).catch((error) => {
+      console.error('Failed to open external link:', error);
+    });
+  } catch (error) {
+    console.error('Rejected invalid external link:', error);
+  }
+}
 
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -19,11 +33,19 @@ function createWindow() {
   });
 
   // Load the built web app
-  mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
+  const appFile = path.join(__dirname, '../dist/index.html');
+  const appUrl = pathToFileURL(appFile).href;
+  mainWindow.loadFile(appFile);
 
-  // Open external links in browser
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (url !== appUrl) {
+      event.preventDefault();
+      openExternalWebUrl(url);
+    }
+  });
+
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url);
+    openExternalWebUrl(url);
     return { action: 'deny' };
   });
 
@@ -89,8 +111,6 @@ function createWindow() {
         },
         { type: 'separator' },
         { role: 'reload' },
-        { role: 'forceReload' },
-        { role: 'toggleDevTools' },
         { type: 'separator' },
         { role: 'resetZoom' },
         { role: 'zoomIn' },
@@ -140,21 +160,13 @@ function createWindow() {
       label: 'Help',
       submenu: [
         {
-          label: 'Keyboard Shortcuts',
-          accelerator: 'CmdOrCtrl+/',
-          click: () => {
-            mainWindow.webContents.send('menu-action', 'show-help');
-          },
-        },
-        { type: 'separator' },
-        {
           label: 'About',
           click: () => {
             const { dialog } = require('electron');
             dialog.showMessageBox(mainWindow, {
               type: 'info',
               title: 'About Todo List',
-              message: 'Todo List App v1.0.0',
+              message: `Todo List App v${app.getVersion()}`,
               detail: 'A beautiful, offline-capable todo list application.\n\nBuilt with React + TypeScript + Electron',
             });
           },

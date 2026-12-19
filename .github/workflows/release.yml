@@ -9,6 +9,9 @@ permissions:
   contents: write
 
 jobs:
+  quality:
+    uses: ./.github/workflows/ci.yml
+
   build-desktop:
     uses: ./.github/workflows/build-desktop.yml
 
@@ -17,6 +20,7 @@ jobs:
 
   create-release:
     needs:
+      - quality
       - build-desktop
       - build-android
     runs-on: ubuntu-latest

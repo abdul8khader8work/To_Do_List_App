@@ -1,20 +1,20 @@
 import { useState, useEffect, useRef, useCallback } from "react";
+import {
+  clearStoredTodos,
+  MAX_TODO_TEXT_LENGTH,
+  parseTodos,
+  readStoredTodos,
+  TODO_STORAGE_KEY,
+  type Priority,
+  type Todo,
+  writeStoredTodos,
+} from "./todoStorage";
+import { reorderVisibleTodos } from "./todoOperations";
+import { TODO_TEXT_CLASS } from "./todoText";
 
 // ==================== TYPES ====================
-type Priority = "low" | "medium" | "high";
 type FilterType = "all" | "active" | "completed";
-type SortType = "newest" | "oldest" | "priority" | "dueDate" | "alphabetical";
-
-interface Todo {
-  id: string;
-  text: string;
-  completed: boolean;
-  createdAt: number;
-  priority: Priority;
-  dueDate: string | null;
-  category: string;
-  order: number;
-}
+type SortType = "newest" | "oldest" | "priority" | "dueDate" | "alphabetical" | "custom";
 
 interface ContextMenuState {
   visible: boolean;
@@ -23,32 +23,18 @@ interface ContextMenuState {
   todoId: string | null;
 }
 
-interface UndoAction {
-  type: "delete" | "complete";
+type UndoAction = {
+  type: "delete";
   todo: Todo;
   previousIndex: number;
+} | {
+  type: "complete";
+  todo: Todo;
 }
 
 // ==================== UTILITIES ====================
 const generateId = (): string =>
   Date.now().toString(36) + Math.random().toString(36).substr(2);
-
-const loadTodos = (): Todo[] => {
-  try {
-    const stored = localStorage.getItem("todos-v2");
-    return stored ? JSON.parse(stored) : [];
-  } catch {
-    return [];
-  }
-};
-
-const saveTodos = (todos: Todo[]) => {
-  try {
-    localStorage.setItem("todos-v2", JSON.stringify(todos));
-  } catch (e) {
-    console.error("Failed to save:", e);
-  }
-};
 
 const loadTheme = (): "light" | "dark" => {
   try {
@@ -149,7 +135,23 @@ const Icons = {
 // ==================== MAIN APP ====================
 export default function App() {
   // Core state
-  const [todos, setTodos] = useState<Todo[]>(() => loadTodos());
+  const [initialStorageRead] = useState(readStoredTodos);
+  const [todos, setTodos] = useState<Todo[]>(
+    () => initialStorageRead.status === "ready" ? initialStorageRead.todos : []
+  );
+  const [storageBlocked, setStorageBlocked] = useState(
+    () => initialStorageRead.status !== "ready"
+  );
+  const [storageError, setStorageError] = useState<string | null>(() => {
+    if (initialStorageRead.status === "invalid") {
+      return "Saved tasks are unreadable. They have been kept unchanged to avoid losing your data.";
+    }
+    if (initialStorageRead.status === "unavailable") {
+      return "Browser storage is unavailable. Saved tasks were not changed.";
+    }
+    return null;
+  });
+  const [importError, setImportError] = useState<string | null>(null);
   const [theme, setTheme] = useState<"light" | "dark">(loadTheme);
   const [filter, setFilter] = useState<FilterType>("all");
   const [sort, setSort] = useState<SortType>("newest");
@@ -182,10 +184,63 @@ export default function App() {
   const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const undoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const menuActionHandler = useRef<(action: string) => void>(() => {});
 
   // ==================== EFFECTS ====================
   // Save todos
-  useEffect(() => { saveTodos(todos); }, [todos]);
+  useEffect(() => {
+    if (storageBlocked) return;
+    try {
+      writeStoredTodos(todos);
+      setStorageError((error) =>
+        error?.startsWith("Could not save") ? null : error
+      );
+    } catch {
+      setStorageError(
+        "Could not save your latest changes. Export a backup and free browser storage space."
+      );
+    }
+  }, [todos, storageBlocked]);
+
+  // Keep valid changes from other tabs in sync without overwriting invalid data.
+  useEffect(() => {
+    const handleStorageChange = (event: StorageEvent) => {
+      if (event.key !== TODO_STORAGE_KEY) return;
+      if (event.newValue === null) {
+        setTodos([]);
+        setStorageBlocked(false);
+        setStorageError(null);
+        return;
+      }
+
+      const parsed = parseTodos(event.newValue);
+      if (parsed === null) {
+        setStorageBlocked(true);
+        setStorageError(
+          "Another tab saved unreadable task data. Saving is paused to preserve it."
+        );
+        return;
+      }
+
+      setTodos(parsed);
+      setStorageBlocked(false);
+      setStorageError(null);
+    };
+
+    window.addEventListener("storage", handleStorageChange);
+    return () => window.removeEventListener("storage", handleStorageChange);
+  }, []);
+
+  const clearUnreadableStorage = () => {
+    try {
+      clearStoredTodos();
+      setTodos([]);
+      setStorageBlocked(false);
+      setStorageError(null);
+    } catch {
+      setStorageError("Could not clear unreadable saved tasks from browser storage.");
+    }
+  };
 
   // Apply theme
   useEffect(() => {
@@ -222,52 +277,10 @@ export default function App() {
 
   // ==================== ELECTRON IPC LISTENER ====================
   useEffect(() => {
-    // Listen for menu actions from Electron
-    const handleElectronAction = (_event: unknown, action: string) => {
-      switch (action) {
-        case "new-todo":
-          setShowAddForm(true);
-          setTimeout(() => inputRef.current?.focus(), 100);
-          break;
-        case "search":
-          setShowSearch(true);
-          break;
-        case "toggle-theme":
-          setTheme((t) => (t === "light" ? "dark" : "light"));
-          break;
-        case "filter-all":
-          setFilter("all");
-          break;
-        case "filter-active":
-          setFilter("active");
-          break;
-        case "filter-completed":
-          setFilter("completed");
-          break;
-        case "toggle-all":
-          toggleAll();
-          break;
-        case "clear-completed":
-          clearCompleted();
-          break;
-        case "export":
-          exportData();
-          break;
-      }
-    };
-
-    // Check if running in Electron
-    if (typeof window !== "undefined" && (window as any).electronAPI) {
-      (window as any).electronAPI.onMenuAction(handleElectronAction);
-    }
-
-    // Also listen via window.electronAPI if exposed by preload
-    if (typeof window !== "undefined" && (window as any).ipcRenderer) {
-      const ipc = (window as any).ipcRenderer;
-      ipc.on("menu-action", handleElectronAction);
-      return () => ipc.removeListener("menu-action", handleElectronAction);
-    }
-  }, [todos]);
+    return window.electronAPI?.onMenuAction((action) => {
+      menuActionHandler.current(action);
+    });
+  }, []);
 
   // ==================== KEYBOARD SHORTCUTS ====================
   useEffect(() => {
@@ -328,9 +341,12 @@ export default function App() {
   };
 
   const toggleTodo = (id: string) => {
+    const todo = todos.find((item) => item.id === id);
+    if (!todo) return;
     setTodos((prev) =>
       prev.map((t) => (t.id === id ? { ...t, completed: !t.completed } : t))
     );
+    setUndoAction({ type: "complete", todo });
   };
 
   const requestDelete = (id: string) => {
@@ -357,6 +373,14 @@ export default function App() {
         newTodos.splice(undoAction.previousIndex, 0, undoAction.todo);
         return newTodos;
       });
+    } else {
+      setTodos((prev) =>
+        prev.map((todo) =>
+          todo.id === undoAction.todo.id
+            ? { ...todo, completed: undoAction.todo.completed }
+            : todo
+        )
+      );
     }
     setUndoAction(null);
     if (undoTimer.current) clearTimeout(undoTimer.current);
@@ -369,7 +393,11 @@ export default function App() {
   };
 
   const saveEdit = () => {
-    if (editingId && editText.trim()) {
+    if (
+      editingId &&
+      editText.trim() &&
+      editText.trim().length <= MAX_TODO_TEXT_LENGTH
+    ) {
       setTodos((prev) =>
         prev.map((t) => (t.id === editingId ? { ...t, text: editText.trim() } : t))
       );
@@ -397,6 +425,42 @@ export default function App() {
     setTodos((prev) => prev.map((t) => ({ ...t, completed: !allCompleted })));
   };
 
+  menuActionHandler.current = (action) => {
+    switch (action) {
+      case "new-todo":
+        setShowAddForm(true);
+        setTimeout(() => inputRef.current?.focus(), 100);
+        break;
+      case "search":
+        setShowSearch(true);
+        break;
+      case "toggle-theme":
+        setTheme((current) => (current === "light" ? "dark" : "light"));
+        break;
+      case "filter-all":
+        setFilter("all");
+        break;
+      case "filter-active":
+        setFilter("active");
+        break;
+      case "filter-completed":
+        setFilter("completed");
+        break;
+      case "toggle-all":
+        toggleAll();
+        break;
+      case "clear-completed":
+        clearCompleted();
+        break;
+      case "export":
+        exportData();
+        break;
+      case "import":
+        fileInputRef.current?.click();
+        break;
+    }
+  };
+
   // ==================== DRAG & DROP ====================
   const handleDragStart = (id: string) => {
     setDraggedId(id);
@@ -413,14 +477,15 @@ export default function App() {
       setDragOverId(null);
       return;
     }
-    setTodos((prev) => {
-      const items = [...prev];
-      const dragIdx = items.findIndex((t) => t.id === draggedId);
-      const dropIdx = items.findIndex((t) => t.id === targetId);
-      const [dragged] = items.splice(dragIdx, 1);
-      items.splice(dropIdx, 0, dragged);
-      return items;
-    });
+    setTodos((prev) =>
+      reorderVisibleTodos(
+        prev,
+        filteredTodos.map((todo) => todo.id),
+        draggedId,
+        targetId,
+      )
+    );
+    setSort("custom");
     setDraggedId(null);
     setDragOverId(null);
   };
@@ -468,24 +533,33 @@ export default function App() {
   const importData = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setImportError(null);
     const reader = new FileReader();
     reader.onload = (event) => {
-      try {
-        const imported = JSON.parse(event.target?.result as string);
-        if (Array.isArray(imported)) {
-          setConfirmDialog({
-            visible: true,
-            title: "Import Data",
-            message: `Import ${imported.length} todos? This will replace your current list.`,
-            onConfirm: () => {
-              setTodos(imported);
-              setConfirmDialog((prev) => ({ ...prev, visible: false }));
-            },
-          });
-        }
-      } catch {
-        alert("Invalid file format");
+      const imported = typeof event.target?.result === "string"
+        ? parseTodos(event.target.result)
+        : null;
+      if (imported === null) {
+        setImportError(
+          `Invalid backup. Choose a JSON file containing valid tasks (task names must be ${MAX_TODO_TEXT_LENGTH} characters or fewer).`
+        );
+        return;
       }
+
+      setConfirmDialog({
+        visible: true,
+        title: "Import Data",
+        message: `Import ${imported.length} todos? This will replace your current list.`,
+        onConfirm: () => {
+          setTodos(imported);
+          setStorageBlocked(false);
+          setStorageError(null);
+          setConfirmDialog((prev) => ({ ...prev, visible: false }));
+        },
+      });
+    };
+    reader.onerror = () => {
+      setImportError("Could not read the selected backup file.");
     };
     reader.readAsText(file);
     e.target.value = "";
@@ -516,6 +590,7 @@ export default function App() {
           if (!b.dueDate) return -1;
           return new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime();
         case "alphabetical": return a.text.localeCompare(b.text);
+        case "custom": return 0;
         default: return b.createdAt - a.createdAt;
       }
     });
@@ -554,6 +629,27 @@ export default function App() {
       }}
     >
       <div className="max-w-xl mx-auto">
+        {storageError && (
+          <div
+            role="alert"
+            className={`mb-4 rounded-xl border p-4 text-sm ${
+              isDark
+                ? "border-amber-700 bg-amber-950 text-amber-100"
+                : "border-amber-300 bg-amber-50 text-amber-900"
+            }`}
+          >
+            <p>{storageError}</p>
+            {storageBlocked && (
+              <button
+                onClick={clearUnreadableStorage}
+                className="mt-2 underline underline-offset-2"
+              >
+                Clear unreadable saved data and start fresh
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Header */}
         <header className="flex items-center justify-between mb-6">
           <div>
@@ -665,6 +761,7 @@ export default function App() {
               onChange={(e) => setNewText(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && addTodo()}
               placeholder="What needs to be done?"
+              maxLength={MAX_TODO_TEXT_LENGTH}
               autoFocus
               className={`w-full px-4 py-3 rounded-xl border-2 mb-3 outline-none transition-colors ${
                 isDark
@@ -806,6 +903,7 @@ export default function App() {
                 <option value="priority">Priority</option>
                 <option value="dueDate">Due Date</option>
                 <option value="alphabetical">A-Z</option>
+                <option value="custom">Custom (drag to reorder)</option>
               </select>
             </div>
           </div>
@@ -839,7 +937,7 @@ export default function App() {
                   onTouchStart={(e) => handleTouchStart(todo.id, e)}
                   onTouchEnd={handleTouchEnd}
                   onTouchMove={handleTouchMove}
-                  className={`flex items-center gap-3 px-4 py-4 transition-all duration-200 no-select ${
+                  className={`group flex items-center gap-3 px-4 py-4 transition-all duration-200 no-select ${
                     todo.completed ? "opacity-50" : ""
                   } ${draggedId === todo.id ? "opacity-30" : ""} ${
                     dragOverId === todo.id && draggedId !== todo.id
@@ -875,6 +973,7 @@ export default function App() {
                         type="text"
                         value={editText}
                         onChange={(e) => setEditText(e.target.value)}
+                        maxLength={MAX_TODO_TEXT_LENGTH}
                         onKeyDown={(e) => {
                           if (e.key === "Enter") saveEdit();
                           if (e.key === "Escape") { setEditingId(null); setEditText(""); }
@@ -889,7 +988,7 @@ export default function App() {
                     ) : (
                       <>
                         <p
-                          className={`font-medium truncate ${
+                          className={`${TODO_TEXT_CLASS} ${
                             todo.completed
                               ? "line-through text-gray-400"
                               : isDark ? "text-white" : "text-gray-700"
@@ -926,9 +1025,7 @@ export default function App() {
                   </div>
 
                   {/* Action Buttons (visible on hover for desktop, always via long-press for mobile) */}
-                  <div className="flex items-center gap-1 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity duration-200"
-                    style={{ opacity: undefined }}
-                  >
+                  <div className="flex items-center gap-1 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 transition-opacity duration-200">
                     <button
                       onClick={() => startEditing(todo)}
                       className={`p-2.5 rounded-xl transition-all min-w-[44px] min-h-[44px] flex items-center justify-center ${
@@ -1026,6 +1123,11 @@ export default function App() {
               💡 Long-press on mobile • Drag to reorder • Ctrl+N to add
             </p>
           </div>
+          {importError && (
+            <p role="alert" className="mt-3 text-sm text-red-500">
+              {importError}
+            </p>
+          )}
         </div>
 
         {/* Keyboard shortcuts help */}
@@ -1126,13 +1228,22 @@ export default function App() {
 
       {/* Undo Toast */}
       {undoAction && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 animate-slide-up">
+        <div
+          className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 animate-slide-up"
+          role="status"
+          aria-live="polite"
+        >
           <div className={`flex items-center gap-3 px-5 py-3 rounded-2xl shadow-2xl ${isDark ? "bg-slate-700" : "bg-gray-800"} text-white`}>
             <span className="text-sm">
-              {undoAction.type === "delete" ? "Todo deleted" : "Todo updated"}
+              {undoAction.type === "delete"
+                ? "Todo deleted"
+                : undoAction.todo.completed
+                ? "Todo marked incomplete"
+                : "Todo marked complete"}
             </span>
             <button
               onClick={performUndo}
+              aria-label="Undo last task change"
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/20 hover:bg-white/30 transition-colors text-sm font-medium min-h-[36px]"
             >
               <Icons.Undo />
