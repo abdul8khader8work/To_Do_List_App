@@ -9,10 +9,11 @@ import {
   type Todo,
   writeStoredTodos,
 } from "./todoStorage";
+import { reorderVisibleTodos } from "./todoOperations";
 
 // ==================== TYPES ====================
 type FilterType = "all" | "active" | "completed";
-type SortType = "newest" | "oldest" | "priority" | "dueDate" | "alphabetical";
+type SortType = "newest" | "oldest" | "priority" | "dueDate" | "alphabetical" | "custom";
 
 interface ContextMenuState {
   visible: boolean;
@@ -21,10 +22,13 @@ interface ContextMenuState {
   todoId: string | null;
 }
 
-interface UndoAction {
-  type: "delete" | "complete";
+type UndoAction = {
+  type: "delete";
   todo: Todo;
   previousIndex: number;
+} | {
+  type: "complete";
+  todo: Todo;
 }
 
 // ==================== UTILITIES ====================
@@ -336,9 +340,12 @@ export default function App() {
   };
 
   const toggleTodo = (id: string) => {
+    const todo = todos.find((item) => item.id === id);
+    if (!todo) return;
     setTodos((prev) =>
       prev.map((t) => (t.id === id ? { ...t, completed: !t.completed } : t))
     );
+    setUndoAction({ type: "complete", todo });
   };
 
   const requestDelete = (id: string) => {
@@ -365,6 +372,14 @@ export default function App() {
         newTodos.splice(undoAction.previousIndex, 0, undoAction.todo);
         return newTodos;
       });
+    } else {
+      setTodos((prev) =>
+        prev.map((todo) =>
+          todo.id === undoAction.todo.id
+            ? { ...todo, completed: undoAction.todo.completed }
+            : todo
+        )
+      );
     }
     setUndoAction(null);
     if (undoTimer.current) clearTimeout(undoTimer.current);
@@ -383,6 +398,32 @@ export default function App() {
       editText.trim().length <= MAX_TODO_TEXT_LENGTH
     ) {
       setTodos((prev) =>
+        prev.map((t) => (t.id === editingId ? { ...t, text: editText.trim() } : t))
+      );
+    }
+    setEditingId(null);
+    setEditText("");
+  };
+
+  const clearCompleted = () => {
+    const completed = todos.filter((t) => t.completed);
+    if (completed.length === 0) return;
+    setConfirmDialog({
+      visible: true,
+      title: "Clear Completed",
+      message: `Remove ${completed.length} completed todo${completed.length > 1 ? "s" : ""}?`,
+      onConfirm: () => {
+        setTodos((prev) => prev.filter((t) => !t.completed));
+        setConfirmDialog((prev) => ({ ...prev, visible: false }));
+      },
+    });
+  };
+
+  const toggleAll = () => {
+    const allCompleted = todos.every((t) => t.completed);
+    setTodos((prev) => prev.map((t) => ({ ...t, completed: !allCompleted })));
+  };
+
   menuActionHandler.current = (action) => {
     switch (action) {
       case "new-todo":
@@ -419,32 +460,6 @@ export default function App() {
     }
   };
 
-        prev.map((t) => (t.id === editingId ? { ...t, text: editText.trim() } : t))
-      );
-    }
-    setEditingId(null);
-    setEditText("");
-  };
-
-  const clearCompleted = () => {
-    const completed = todos.filter((t) => t.completed);
-    if (completed.length === 0) return;
-    setConfirmDialog({
-      visible: true,
-      title: "Clear Completed",
-      message: `Remove ${completed.length} completed todo${completed.length > 1 ? "s" : ""}?`,
-      onConfirm: () => {
-        setTodos((prev) => prev.filter((t) => !t.completed));
-        setConfirmDialog((prev) => ({ ...prev, visible: false }));
-      },
-    });
-  };
-
-  const toggleAll = () => {
-    const allCompleted = todos.every((t) => t.completed);
-    setTodos((prev) => prev.map((t) => ({ ...t, completed: !allCompleted })));
-  };
-
   // ==================== DRAG & DROP ====================
   const handleDragStart = (id: string) => {
     setDraggedId(id);
@@ -461,14 +476,15 @@ export default function App() {
       setDragOverId(null);
       return;
     }
-    setTodos((prev) => {
-      const items = [...prev];
-      const dragIdx = items.findIndex((t) => t.id === draggedId);
-      const dropIdx = items.findIndex((t) => t.id === targetId);
-      const [dragged] = items.splice(dragIdx, 1);
-      items.splice(dropIdx, 0, dragged);
-      return items;
-    });
+    setTodos((prev) =>
+      reorderVisibleTodos(
+        prev,
+        filteredTodos.map((todo) => todo.id),
+        draggedId,
+        targetId,
+      )
+    );
+    setSort("custom");
     setDraggedId(null);
     setDragOverId(null);
   };
@@ -516,6 +532,7 @@ export default function App() {
   const importData = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setImportError(null);
     const reader = new FileReader();
     reader.onload = (event) => {
       const imported = typeof event.target?.result === "string"
@@ -527,6 +544,21 @@ export default function App() {
         );
         return;
       }
+
+      setConfirmDialog({
+        visible: true,
+        title: "Import Data",
+        message: `Import ${imported.length} todos? This will replace your current list.`,
+        onConfirm: () => {
+          setTodos(imported);
+          setStorageBlocked(false);
+          setStorageError(null);
+          setConfirmDialog((prev) => ({ ...prev, visible: false }));
+        },
+      });
+    };
+    reader.onerror = () => {
+      setImportError("Could not read the selected backup file.");
     };
     reader.readAsText(file);
     e.target.value = "";
@@ -557,6 +589,7 @@ export default function App() {
           if (!b.dueDate) return -1;
           return new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime();
         case "alphabetical": return a.text.localeCompare(b.text);
+        case "custom": return 0;
         default: return b.createdAt - a.createdAt;
       }
     });
@@ -580,27 +613,11 @@ export default function App() {
     if (date.getTime() === tomorrow.getTime()) return "Tomorrow";
     return date.toLocaleDateString("en-US", { month: "short", day: "numeric" });
   };
-    setImportError(null);
 
   const isDark = theme === "dark";
 
   // ==================== RENDER ====================
   return (
-
-      setConfirmDialog({
-        visible: true,
-        title: "Import Data",
-        message: `Import ${imported.length} todos? This will replace your current list.`,
-        onConfirm: () => {
-          setTodos(imported);
-          setStorageBlocked(false);
-          setStorageError(null);
-          setConfirmDialog((prev) => ({ ...prev, visible: false }));
-        },
-      });
-    };
-    reader.onerror = () => {
-      setImportError("Could not read the selected backup file.");
     <div
       className="min-h-screen py-4 px-4 pb-8 transition-colors duration-300"
       style={{
@@ -611,6 +628,27 @@ export default function App() {
       }}
     >
       <div className="max-w-xl mx-auto">
+        {storageError && (
+          <div
+            role="alert"
+            className={`mb-4 rounded-xl border p-4 text-sm ${
+              isDark
+                ? "border-amber-700 bg-amber-950 text-amber-100"
+                : "border-amber-300 bg-amber-50 text-amber-900"
+            }`}
+          >
+            <p>{storageError}</p>
+            {storageBlocked && (
+              <button
+                onClick={clearUnreadableStorage}
+                className="mt-2 underline underline-offset-2"
+              >
+                Clear unreadable saved data and start fresh
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Header */}
         <header className="flex items-center justify-between mb-6">
           <div>
@@ -685,27 +723,6 @@ export default function App() {
               </span>
             </div>
             <div className={`h-2 rounded-full overflow-hidden ${isDark ? "bg-slate-700" : "bg-gray-200"}`}>
-        {storageError && (
-          <div
-            role="alert"
-            className={`mb-4 rounded-xl border p-4 text-sm ${
-              isDark
-                ? "border-amber-700 bg-amber-950 text-amber-100"
-                : "border-amber-300 bg-amber-50 text-amber-900"
-            }`}
-          >
-            <p>{storageError}</p>
-            {storageBlocked && (
-              <button
-                onClick={clearUnreadableStorage}
-                className="mt-2 underline underline-offset-2"
-              >
-                Clear unreadable saved data and start fresh
-              </button>
-            )}
-          </div>
-        )}
-
               <div
                 className="h-full bg-gradient-to-r from-indigo-500 to-purple-500 rounded-full transition-all duration-500"
                 style={{ width: `${completionPercent}%` }}
@@ -743,6 +760,7 @@ export default function App() {
               onChange={(e) => setNewText(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && addTodo()}
               placeholder="What needs to be done?"
+              maxLength={MAX_TODO_TEXT_LENGTH}
               autoFocus
               className={`w-full px-4 py-3 rounded-xl border-2 mb-3 outline-none transition-colors ${
                 isDark
@@ -838,7 +856,6 @@ export default function App() {
         {/* Filter & Sort Bar */}
         {todos.length > 0 && (
           <div className={`rounded-2xl shadow-lg p-3 mb-4 ${isDark ? "bg-slate-800" : "bg-white"}`}>
-              maxLength={MAX_TODO_TEXT_LENGTH}
             <div className="flex items-center justify-between mb-2">
               <button
                 onClick={toggleAll}
@@ -885,6 +902,7 @@ export default function App() {
                 <option value="priority">Priority</option>
                 <option value="dueDate">Due Date</option>
                 <option value="alphabetical">A-Z</option>
+                <option value="custom">Custom (drag to reorder)</option>
               </select>
             </div>
           </div>
@@ -918,7 +936,7 @@ export default function App() {
                   onTouchStart={(e) => handleTouchStart(todo.id, e)}
                   onTouchEnd={handleTouchEnd}
                   onTouchMove={handleTouchMove}
-                  className={`flex items-center gap-3 px-4 py-4 transition-all duration-200 no-select ${
+                  className={`group flex items-center gap-3 px-4 py-4 transition-all duration-200 no-select ${
                     todo.completed ? "opacity-50" : ""
                   } ${draggedId === todo.id ? "opacity-30" : ""} ${
                     dragOverId === todo.id && draggedId !== todo.id
@@ -954,6 +972,7 @@ export default function App() {
                         type="text"
                         value={editText}
                         onChange={(e) => setEditText(e.target.value)}
+                        maxLength={MAX_TODO_TEXT_LENGTH}
                         onKeyDown={(e) => {
                           if (e.key === "Enter") saveEdit();
                           if (e.key === "Escape") { setEditingId(null); setEditText(""); }
@@ -1005,9 +1024,7 @@ export default function App() {
                   </div>
 
                   {/* Action Buttons (visible on hover for desktop, always via long-press for mobile) */}
-                  <div className="flex items-center gap-1 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity duration-200"
-                    style={{ opacity: undefined }}
-                  >
+                  <div className="flex items-center gap-1 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 transition-opacity duration-200">
                     <button
                       onClick={() => startEditing(todo)}
                       className={`p-2.5 rounded-xl transition-all min-w-[44px] min-h-[44px] flex items-center justify-center ${
@@ -1051,7 +1068,6 @@ export default function App() {
             )}
           </div>
 
-                        maxLength={MAX_TODO_TEXT_LENGTH}
           {/* Footer */}
           {todos.length > 0 && (
             <div className={`flex items-center justify-between px-4 py-3 border-t ${isDark ? "border-slate-700" : "border-gray-100"}`}>
@@ -1106,6 +1122,11 @@ export default function App() {
               💡 Long-press on mobile • Drag to reorder • Ctrl+N to add
             </p>
           </div>
+          {importError && (
+            <p role="alert" className="mt-3 text-sm text-red-500">
+              {importError}
+            </p>
+          )}
         </div>
 
         {/* Keyboard shortcuts help */}
@@ -1202,22 +1223,26 @@ export default function App() {
             </div>
           </div>
         </div>
-          {importError && (
-            <p role="alert" className="mt-3 text-sm text-red-500">
-              {importError}
-            </p>
-          )}
       )}
 
       {/* Undo Toast */}
       {undoAction && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 animate-slide-up">
+        <div
+          className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 animate-slide-up"
+          role="status"
+          aria-live="polite"
+        >
           <div className={`flex items-center gap-3 px-5 py-3 rounded-2xl shadow-2xl ${isDark ? "bg-slate-700" : "bg-gray-800"} text-white`}>
             <span className="text-sm">
-              {undoAction.type === "delete" ? "Todo deleted" : "Todo updated"}
+              {undoAction.type === "delete"
+                ? "Todo deleted"
+                : undoAction.todo.completed
+                ? "Todo marked incomplete"
+                : "Todo marked complete"}
             </span>
             <button
               onClick={performUndo}
+              aria-label="Undo last task change"
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/20 hover:bg-white/30 transition-colors text-sm font-medium min-h-[36px]"
             >
               <Icons.Undo />
