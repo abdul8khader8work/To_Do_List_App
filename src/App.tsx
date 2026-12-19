@@ -183,6 +183,7 @@ export default function App() {
   // ==================== EFFECTS ====================
   // Save todos
   useEffect(() => {
+  const menuActionHandler = useRef<(action: string) => void>(() => {});
     if (storageBlocked) return;
     try {
       writeStoredTodos(todos);
@@ -271,52 +272,10 @@ export default function App() {
 
   // ==================== ELECTRON IPC LISTENER ====================
   useEffect(() => {
-    // Listen for menu actions from Electron
-    const handleElectronAction = (_event: unknown, action: string) => {
-      switch (action) {
-        case "new-todo":
-          setShowAddForm(true);
-          setTimeout(() => inputRef.current?.focus(), 100);
-          break;
-        case "search":
-          setShowSearch(true);
-          break;
-        case "toggle-theme":
-          setTheme((t) => (t === "light" ? "dark" : "light"));
-          break;
-        case "filter-all":
-          setFilter("all");
-          break;
-        case "filter-active":
-          setFilter("active");
-          break;
-        case "filter-completed":
-          setFilter("completed");
-          break;
-        case "toggle-all":
-          toggleAll();
-          break;
-        case "clear-completed":
-          clearCompleted();
-          break;
-        case "export":
-          exportData();
-          break;
-      }
-    };
-
-    // Check if running in Electron
-    if (typeof window !== "undefined" && (window as any).electronAPI) {
-      (window as any).electronAPI.onMenuAction(handleElectronAction);
-    }
-
-    // Also listen via window.electronAPI if exposed by preload
-    if (typeof window !== "undefined" && (window as any).ipcRenderer) {
-      const ipc = (window as any).ipcRenderer;
-      ipc.on("menu-action", handleElectronAction);
-      return () => ipc.removeListener("menu-action", handleElectronAction);
-    }
-  }, [todos]);
+    return window.electronAPI?.onMenuAction((action) => {
+      menuActionHandler.current(action);
+    });
+  }, []);
 
   // ==================== KEYBOARD SHORTCUTS ====================
   useEffect(() => {
@@ -424,6 +383,42 @@ export default function App() {
       editText.trim().length <= MAX_TODO_TEXT_LENGTH
     ) {
       setTodos((prev) =>
+  menuActionHandler.current = (action) => {
+    switch (action) {
+      case "new-todo":
+        setShowAddForm(true);
+        setTimeout(() => inputRef.current?.focus(), 100);
+        break;
+      case "search":
+        setShowSearch(true);
+        break;
+      case "toggle-theme":
+        setTheme((current) => (current === "light" ? "dark" : "light"));
+        break;
+      case "filter-all":
+        setFilter("all");
+        break;
+      case "filter-active":
+        setFilter("active");
+        break;
+      case "filter-completed":
+        setFilter("completed");
+        break;
+      case "toggle-all":
+        toggleAll();
+        break;
+      case "clear-completed":
+        clearCompleted();
+        break;
+      case "export":
+        exportData();
+        break;
+      case "import":
+        fileInputRef.current?.click();
+        break;
+    }
+  };
+
         prev.map((t) => (t.id === editingId ? { ...t, text: editText.trim() } : t))
       );
     }
