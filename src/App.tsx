@@ -1,20 +1,18 @@
 import { useState, useEffect, useRef, useCallback } from "react";
+import {
+  clearStoredTodos,
+  MAX_TODO_TEXT_LENGTH,
+  parseTodos,
+  readStoredTodos,
+  TODO_STORAGE_KEY,
+  type Priority,
+  type Todo,
+  writeStoredTodos,
+} from "./todoStorage";
 
 // ==================== TYPES ====================
-type Priority = "low" | "medium" | "high";
 type FilterType = "all" | "active" | "completed";
 type SortType = "newest" | "oldest" | "priority" | "dueDate" | "alphabetical";
-
-interface Todo {
-  id: string;
-  text: string;
-  completed: boolean;
-  createdAt: number;
-  priority: Priority;
-  dueDate: string | null;
-  category: string;
-  order: number;
-}
 
 interface ContextMenuState {
   visible: boolean;
@@ -32,23 +30,6 @@ interface UndoAction {
 // ==================== UTILITIES ====================
 const generateId = (): string =>
   Date.now().toString(36) + Math.random().toString(36).substr(2);
-
-const loadTodos = (): Todo[] => {
-  try {
-    const stored = localStorage.getItem("todos-v2");
-    return stored ? JSON.parse(stored) : [];
-  } catch {
-    return [];
-  }
-};
-
-const saveTodos = (todos: Todo[]) => {
-  try {
-    localStorage.setItem("todos-v2", JSON.stringify(todos));
-  } catch (e) {
-    console.error("Failed to save:", e);
-  }
-};
 
 const loadTheme = (): "light" | "dark" => {
   try {
@@ -149,7 +130,23 @@ const Icons = {
 // ==================== MAIN APP ====================
 export default function App() {
   // Core state
-  const [todos, setTodos] = useState<Todo[]>(() => loadTodos());
+  const [initialStorageRead] = useState(readStoredTodos);
+  const [todos, setTodos] = useState<Todo[]>(
+    () => initialStorageRead.status === "ready" ? initialStorageRead.todos : []
+  );
+  const [storageBlocked, setStorageBlocked] = useState(
+    () => initialStorageRead.status !== "ready"
+  );
+  const [storageError, setStorageError] = useState<string | null>(() => {
+    if (initialStorageRead.status === "invalid") {
+      return "Saved tasks are unreadable. They have been kept unchanged to avoid losing your data.";
+    }
+    if (initialStorageRead.status === "unavailable") {
+      return "Browser storage is unavailable. Saved tasks were not changed.";
+    }
+    return null;
+  });
+  const [importError, setImportError] = useState<string | null>(null);
   const [theme, setTheme] = useState<"light" | "dark">(loadTheme);
   const [filter, setFilter] = useState<FilterType>("all");
   const [sort, setSort] = useState<SortType>("newest");
@@ -185,7 +182,59 @@ export default function App() {
 
   // ==================== EFFECTS ====================
   // Save todos
-  useEffect(() => { saveTodos(todos); }, [todos]);
+  useEffect(() => {
+    if (storageBlocked) return;
+    try {
+      writeStoredTodos(todos);
+      setStorageError((error) =>
+        error?.startsWith("Could not save") ? null : error
+      );
+    } catch {
+      setStorageError(
+        "Could not save your latest changes. Export a backup and free browser storage space."
+      );
+    }
+  }, [todos, storageBlocked]);
+
+  // Keep valid changes from other tabs in sync without overwriting invalid data.
+  useEffect(() => {
+    const handleStorageChange = (event: StorageEvent) => {
+      if (event.key !== TODO_STORAGE_KEY) return;
+      if (event.newValue === null) {
+        setTodos([]);
+        setStorageBlocked(false);
+        setStorageError(null);
+        return;
+      }
+
+      const parsed = parseTodos(event.newValue);
+      if (parsed === null) {
+        setStorageBlocked(true);
+        setStorageError(
+          "Another tab saved unreadable task data. Saving is paused to preserve it."
+        );
+        return;
+      }
+
+      setTodos(parsed);
+      setStorageBlocked(false);
+      setStorageError(null);
+    };
+
+    window.addEventListener("storage", handleStorageChange);
+    return () => window.removeEventListener("storage", handleStorageChange);
+  }, []);
+
+  const clearUnreadableStorage = () => {
+    try {
+      clearStoredTodos();
+      setTodos([]);
+      setStorageBlocked(false);
+      setStorageError(null);
+    } catch {
+      setStorageError("Could not clear unreadable saved tasks from browser storage.");
+    }
+  };
 
   // Apply theme
   useEffect(() => {
@@ -369,7 +418,11 @@ export default function App() {
   };
 
   const saveEdit = () => {
-    if (editingId && editText.trim()) {
+    if (
+      editingId &&
+      editText.trim() &&
+      editText.trim().length <= MAX_TODO_TEXT_LENGTH
+    ) {
       setTodos((prev) =>
         prev.map((t) => (t.id === editingId ? { ...t, text: editText.trim() } : t))
       );
@@ -470,21 +523,14 @@ export default function App() {
     if (!file) return;
     const reader = new FileReader();
     reader.onload = (event) => {
-      try {
-        const imported = JSON.parse(event.target?.result as string);
-        if (Array.isArray(imported)) {
-          setConfirmDialog({
-            visible: true,
-            title: "Import Data",
-            message: `Import ${imported.length} todos? This will replace your current list.`,
-            onConfirm: () => {
-              setTodos(imported);
-              setConfirmDialog((prev) => ({ ...prev, visible: false }));
-            },
-          });
-        }
-      } catch {
-        alert("Invalid file format");
+      const imported = typeof event.target?.result === "string"
+        ? parseTodos(event.target.result)
+        : null;
+      if (imported === null) {
+        setImportError(
+          `Invalid backup. Choose a JSON file containing valid tasks (task names must be ${MAX_TODO_TEXT_LENGTH} characters or fewer).`
+        );
+        return;
       }
     };
     reader.readAsText(file);
@@ -539,11 +585,27 @@ export default function App() {
     if (date.getTime() === tomorrow.getTime()) return "Tomorrow";
     return date.toLocaleDateString("en-US", { month: "short", day: "numeric" });
   };
+    setImportError(null);
 
   const isDark = theme === "dark";
 
   // ==================== RENDER ====================
   return (
+
+      setConfirmDialog({
+        visible: true,
+        title: "Import Data",
+        message: `Import ${imported.length} todos? This will replace your current list.`,
+        onConfirm: () => {
+          setTodos(imported);
+          setStorageBlocked(false);
+          setStorageError(null);
+          setConfirmDialog((prev) => ({ ...prev, visible: false }));
+        },
+      });
+    };
+    reader.onerror = () => {
+      setImportError("Could not read the selected backup file.");
     <div
       className="min-h-screen py-4 px-4 pb-8 transition-colors duration-300"
       style={{
@@ -628,6 +690,27 @@ export default function App() {
               </span>
             </div>
             <div className={`h-2 rounded-full overflow-hidden ${isDark ? "bg-slate-700" : "bg-gray-200"}`}>
+        {storageError && (
+          <div
+            role="alert"
+            className={`mb-4 rounded-xl border p-4 text-sm ${
+              isDark
+                ? "border-amber-700 bg-amber-950 text-amber-100"
+                : "border-amber-300 bg-amber-50 text-amber-900"
+            }`}
+          >
+            <p>{storageError}</p>
+            {storageBlocked && (
+              <button
+                onClick={clearUnreadableStorage}
+                className="mt-2 underline underline-offset-2"
+              >
+                Clear unreadable saved data and start fresh
+              </button>
+            )}
+          </div>
+        )}
+
               <div
                 className="h-full bg-gradient-to-r from-indigo-500 to-purple-500 rounded-full transition-all duration-500"
                 style={{ width: `${completionPercent}%` }}
@@ -760,6 +843,7 @@ export default function App() {
         {/* Filter & Sort Bar */}
         {todos.length > 0 && (
           <div className={`rounded-2xl shadow-lg p-3 mb-4 ${isDark ? "bg-slate-800" : "bg-white"}`}>
+              maxLength={MAX_TODO_TEXT_LENGTH}
             <div className="flex items-center justify-between mb-2">
               <button
                 onClick={toggleAll}
@@ -972,6 +1056,7 @@ export default function App() {
             )}
           </div>
 
+                        maxLength={MAX_TODO_TEXT_LENGTH}
           {/* Footer */}
           {todos.length > 0 && (
             <div className={`flex items-center justify-between px-4 py-3 border-t ${isDark ? "border-slate-700" : "border-gray-100"}`}>
@@ -1122,6 +1207,11 @@ export default function App() {
             </div>
           </div>
         </div>
+          {importError && (
+            <p role="alert" className="mt-3 text-sm text-red-500">
+              {importError}
+            </p>
+          )}
       )}
 
       {/* Undo Toast */}
