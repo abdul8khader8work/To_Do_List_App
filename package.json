@@ -7,7 +7,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
   },
   "dependencies": {
     "@capacitor/core": "^7.4.3",
@@ -38,7 +39,8 @@
     "electron-builder": "^26.0.12",
     "tailwindcss": "^4.1.7",
     "typescript": "^5.7.0",
-    "vite": "^6.3.5"
+    "vite": "^6.4.6",
+    "vitest": "^4.1.12"
   },
   "allowScripts": {
     "electron@35.7.5": true,
